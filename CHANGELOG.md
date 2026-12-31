@@ -9,6 +9,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- **Startup cover_phash backfill no longer blocks other writers** (#45): covers
+  are hashed outside any write transaction and updates are committed in small
+  batches, so concurrent startup writers do not hit `database is locked`.
+
 ## [3.15.0] — 2026-10-24
 
 Wave D of the **discovery fix pass**, built while the first scans of the

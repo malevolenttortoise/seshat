@@ -10,6 +10,8 @@ table. Covers the four resolution paths:
 
 Backfill is exercised on a populated tmp DB to confirm idempotency.
 """
+import asyncio
+import time
 from io import BytesIO
 
 import aiosqlite
@@ -183,6 +185,57 @@ class TestBackfill:
         u2, _ = await cph.backfill_cover_phashes_from_paths(disc_db)
         assert u1 == 1
         assert u2 == 0  # row already populated, second pass is no-op
+
+    @pytest.mark.asyncio
+    async def test_hashing_does_not_hold_write_lock(
+        self, disc_db, tmp_path, monkeypatch,
+    ):
+        """A second writer must be able to commit while the backfill hashes.
+
+        Regression for #45: the backfill used to UPDATE the first row and
+        keep that write transaction open across the whole hash loop, so a
+        concurrent startup writer waited out its busy_timeout and failed
+        with `database is locked`.
+        """
+        from app.discovery import database as ddb
+
+        cover = tmp_path / "cover.jpg"
+        cover.write_bytes(_make_jpeg_bytes())
+        for bid in (30, 31, 32, 33):
+            await disc_db.execute(
+                "INSERT INTO books (id, title, source, owned, cover_path) "
+                "VALUES (?, 'T', 'calibre', 1, ?)",
+                (bid, str(cover)),
+            )
+            await disc_db.execute(
+                "INSERT OR IGNORE INTO book_authors (book_id, author_id, position) "
+                "VALUES (?, 1, 0)", (bid,),
+            )
+        await disc_db.commit()
+
+        real_hash = cph.hash_image_file
+
+        def slow_hash(path):
+            time.sleep(0.15)
+            return real_hash(path)
+
+        monkeypatch.setattr(cph, "hash_image_file", slow_hash)
+
+        task = asyncio.create_task(cph.backfill_cover_phashes_from_paths(disc_db))
+        await asyncio.sleep(0.05)
+
+        other = await aiosqlite.connect(str(ddb.get_db_path("test")))
+        try:
+            await other.execute("PRAGMA busy_timeout=100")
+            await other.execute(
+                "UPDATE books SET title = 'changed' WHERE id = 30"
+            )
+            await other.commit()
+        finally:
+            await other.close()
+
+        updated, skipped = await task
+        assert (updated, skipped) == (4, 0)
 
 
 # ─── The cookie goes only to MAM cover paths (audit L1-07) ──────

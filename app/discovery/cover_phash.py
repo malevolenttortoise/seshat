@@ -16,6 +16,7 @@ hosts on every container restart.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -24,6 +25,12 @@ import aiosqlite
 from app.mam.cover_hash import hash_image_file, hash_image_bytes
 
 _log = logging.getLogger("seshat.discovery.cover_phash")
+
+# Commit progress in small batches so the SQLite single-writer lock is
+# never held while cover files are being read and hashed. Hashing a large
+# Calibre library takes tens of seconds; holding one write transaction for
+# the whole run makes concurrent startup writers hit the 30s busy timeout.
+BACKFILL_BATCH_SIZE = 50
 
 
 async def backfill_cover_phashes_from_paths(
@@ -45,18 +52,25 @@ async def backfill_cover_phashes_from_paths(
     )).fetchall()
     updated = 0
     skipped = 0
-    for r in rows:
-        h = hash_image_file(r["cover_path"])
-        if not h:
-            skipped += 1
-            continue
-        await db.execute(
-            "UPDATE books SET cover_phash = ? WHERE id = ?",
-            (h, r["id"]),
-        )
-        updated += 1
+    for start in range(0, len(rows), BACKFILL_BATCH_SIZE):
+        batch = rows[start:start + BACKFILL_BATCH_SIZE]
+        # Hash the whole batch outside any write transaction (and off the
+        # event loop so other coroutines can run while files are decoded).
+        pending: list[tuple[str, int]] = []
+        for r in batch:
+            h = await asyncio.to_thread(hash_image_file, r["cover_path"])
+            if not h:
+                skipped += 1
+                continue
+            pending.append((h, r["id"]))
+        if pending:
+            await db.executemany(
+                "UPDATE books SET cover_phash = ? WHERE id = ?",
+                pending,
+            )
+            await db.commit()
+            updated += len(pending)
     if updated or skipped:
-        await db.commit()
         _log.info(
             "cover_phash backfill: %d updated, %d skipped (missing/unreadable)",
             updated, skipped,
